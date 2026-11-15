@@ -272,6 +272,9 @@ def generate(api_key, script_text, speed):
 
     if "error" in state:
         yield log[-8000:], None, f"生成失败：{state['error']}", str(ep_dir)
+    elif shutil.which("ffprobe") is None:
+        # Gradio 的视频预览要靠 ffprobe 读时长，缺了会报 WinError 2
+        yield log[-8000:], None, f"成片已生成（缺少 ffprobe 无法预览）：{state['video']}", str(ep_dir)
     else:
         yield log[-8000:], state["video"], f"完成：{state['video']}", str(ep_dir)
 
@@ -359,6 +362,10 @@ if __name__ == "__main__":
     # 打包后的冒烟测试入口：只构建界面，不启动服务
     if "--self-check" in sys.argv:
         build_ui()
+        missing = [name for name in ("ffmpeg", "ffprobe") if shutil.which(name) is None]
+        if missing:
+            print("FAIL: missing " + ", ".join(missing))
+            sys.exit(1)
         print("OK: UI built")
         sys.exit(0)
 
