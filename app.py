@@ -253,7 +253,14 @@ def generate(api_key, script_text, speed):
                 out = compose(ep_dir)
             state["video"] = str(out)
         except Exception as exc:  # 把异常显示到页面，而不是让程序崩掉
-            state["error"] = f"{type(exc).__name__}: {exc}"
+            msg = f"{type(exc).__name__}: {exc}"
+            if any(k in msg for k in ("TLS", "网络", "SSL", "Timeout", "Connection", "下载失败")):
+                msg += (
+                    "\n提示：这是本机到阿里云的网络连接被中断（代理、VPN 或公司网络拦截常见），"
+                    "不是密钥或代码问题。已自动重试 3 次，仍然失败；网络恢复后再点一次生成即可，"
+                    "已完成的图片和音频会直接复用。"
+                )
+            state["error"] = msg
         finally:
             q.put(None)
 

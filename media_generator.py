@@ -23,6 +23,33 @@ MIME_MAP = {
 }
 
 
+def post_json(
+    url: str,
+    headers: dict,
+    payload: dict,
+    timeout: int = 120,
+    attempts: int = 3,
+) -> dict:
+    """POST 并返回 JSON；网络抖动（TLS 中断 / 连接重置 / 5xx）自动重试。"""
+    last = ""
+    for attempt in range(1, attempts + 1):
+        try:
+            resp = requests.post(url, headers=headers, json=payload, timeout=timeout)
+        except requests.exceptions.SSLError as exc:
+            last = f"TLS 握手失败（{exc.__class__.__name__}）：{str(exc)[:120]}"
+        except requests.exceptions.RequestException as exc:
+            last = f"网络错误（{exc.__class__.__name__}）：{str(exc)[:120]}"
+        else:
+            if resp.status_code == 200:
+                return resp.json()
+            if resp.status_code < 500 and resp.status_code != 429:
+                raise RuntimeError(f"API 返回 HTTP {resp.status_code}：{resp.text[:300]}")
+            last = f"HTTP {resp.status_code}：{resp.text[:200]}"
+        if attempt < attempts:
+            time.sleep(2 * attempt)
+    raise RuntimeError(f"接口连续 {attempts} 次失败，最后一次：{last}")
+
+
 class QwenMediaGenerator:
     """封装 Qwen 图片生成 + TTS 语音合成，方便短视频批量制作。"""
 
@@ -37,7 +64,7 @@ class QwenMediaGenerator:
         self.timeout = timeout
         self.session = requests.Session()
         self.session.headers.update({
-            "Authorization": f"Bearer {api_key}",
+            "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
         })
 
@@ -244,10 +271,12 @@ class QwenMediaGenerator:
 
     def _post(self, payload: dict) -> dict:
         """发送 POST 请求并返回 JSON。"""
-        resp = self.session.post(API_URL, json=payload, timeout=self.timeout)
-        if resp.status_code != 200:
-            raise RuntimeError(f"API 调用失败 (HTTP {resp.status_code}): {resp.text}")
-        return resp.json()
+        return post_json(
+            API_URL,
+            headers=dict(self.session.headers),
+            payload=payload,
+            timeout=self.timeout,
+        )
 
     def _image_to_input(self, image: str) -> str:
         """将输入图片转换为 API 可接受的字符串。"""
@@ -271,11 +300,20 @@ class QwenMediaGenerator:
         注意：不能用 self.session，否则会带上 Authorization 头，
         导致 OSS 预签名 URL 鉴权失败（403）。
         """
-        resp = requests.get(url, stream=True, timeout=self.timeout)
-        resp.raise_for_status()
-        with open(path, "wb") as f:
-            for chunk in resp.iter_content(chunk_size=8192):
-                f.write(chunk)
+        last = ""
+        for attempt in range(1, 4):
+            try:
+                resp = requests.get(url, stream=True, timeout=self.timeout)
+                resp.raise_for_status()
+                with open(path, "wb") as f:
+                    for chunk in resp.iter_content(chunk_size=8192):
+                        f.write(chunk)
+                return
+            except requests.exceptions.RequestException as exc:
+                last = f"{exc.__class__.__name__}: {str(exc)[:120]}"
+                if attempt < 3:
+                    time.sleep(2 * attempt)
+        raise RuntimeError(f"文件下载失败（已重试 3 次）：{last}")
 
 
 if __name__ == "__main__":

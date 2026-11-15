@@ -7,7 +7,7 @@
 import json
 import re
 
-import requests
+from media_generator import post_json
 
 CHAT_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
 MODEL = "qwen-plus"
@@ -75,14 +75,13 @@ def _llm_scenes(api_key, title, lines, series_desc):
         ],
         "temperature": 0.7,
     }
-    resp = requests.post(
+    data = post_json(
         CHAT_URL,
         headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-        json=payload,
+        payload=payload,
         timeout=120,
     )
-    resp.raise_for_status()
-    content = resp.json()["choices"][0]["message"]["content"]
+    content = data["choices"][0]["message"]["content"]
     data = json.loads(_json_content(content))
 
     scenes = []
