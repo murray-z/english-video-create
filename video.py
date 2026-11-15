@@ -4,6 +4,7 @@
     python build_video.py series/02_restaurant/episodes/ep01_bill_and_pack
 """
 
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -14,19 +15,16 @@ from episode import Episode
 FPS = 30
 WIDTH, HEIGHT = 1920, 1080
 
-# 跨平台中文字体：macOS 用苹方，Windows 用微软雅黑
-if sys.platform == "darwin":
-    FONT_FILE = "/System/Library/Fonts/PingFang.ttc"
-    FONT_NAME = "PingFang SC"
-elif sys.platform.startswith("win"):
+# 跨平台中文字体：Windows 复制微软雅黑到临时目录；其他系统用 fontconfig 按字体名查找
+if sys.platform.startswith("win"):
     FONT_FILE = "C:/Windows/Fonts/msyh.ttc"
     FONT_NAME = "Microsoft YaHei"
+elif sys.platform == "darwin":
+    FONT_FILE = ""
+    FONT_NAME = "PingFang SC"
 else:
-    FONT_FILE = "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"
+    FONT_FILE = ""
     FONT_NAME = "Noto Sans CJK SC"
-
-# drawtext 里冒号是参数分隔符，Windows 盘符需要转义
-FONT_ARG = FONT_FILE.replace(":", "\\:")
 
 # 字幕样式：白字黑边，底部居中，字号偏大（照顾老年受众）
 SUB_STYLE = (
@@ -67,14 +65,27 @@ TITLE_FONTSIZE = 90
 TITLE_Y = 44
 
 
-def _esc(text: str) -> str:
-    """转义 drawtext 里会引起解析问题的字符。"""
-    return text.replace("'", "’").replace(":", "：")
-
-
 def _run(cmd: list[str], cwd: Path) -> None:
     print(" ".join(cmd))
-    subprocess.run(cmd, cwd=cwd, check=True)
+    proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, errors="replace")
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()[-1200:]
+        raise RuntimeError(f"ffmpeg 执行失败（退出码 {proc.returncode}）\n{detail}")
+
+
+def _font_arg(tmp_dir: Path) -> str:
+    """把字体复制到临时目录后用相对路径引用，避开 Windows 盘符冒号和转义问题。"""
+    if FONT_FILE and Path(FONT_FILE).exists():
+        font = tmp_dir / f"_font{Path(FONT_FILE).suffix}"
+        shutil.copyfile(FONT_FILE, font)
+        return f"fontfile={font.name}"
+    return f"font='{FONT_NAME}'"
+
+
+def _text_file(tmp_dir: Path, name: str, text: str) -> str:
+    """中文交给 drawtext 从文件读取，绕开命令行编码问题。"""
+    (tmp_dir / name).write_text(text, encoding="utf-8")
+    return f"textfile={name}"
 
 
 def build_timeline(ep: Episode) -> tuple[list[dict], float]:
@@ -104,7 +115,7 @@ def build_timeline(ep: Episode) -> tuple[list[dict], float]:
     return scenes, cursor
 
 
-def _clip_filter(duration: float, overlay: str, title: str = "") -> str:
+def _clip_filter(duration: float, overlay: str, title: str, font: str) -> str:
     """2 倍放大后做缓慢推近，避免缩放抖动。"""
     frames = max(int(round(duration * FPS)), 1)
     step = 0.06 / frames
@@ -122,7 +133,7 @@ def _clip_filter(duration: float, overlay: str, title: str = "") -> str:
     # 主题：白字深色描边，无底色，固定在画面上方
     if title:
         vf += (
-            f",drawtext=fontfile={FONT_ARG}:text='{_esc(title)}':"
+            f",drawtext={font}:{title}:"
             f"fontcolor=white:fontsize={TITLE_FONTSIZE}:"
             f"borderw=7:bordercolor=0x3D2B1F:"
             f"x='(w-text_w)/2':y={TITLE_Y}"
@@ -131,7 +142,7 @@ def _clip_filter(duration: float, overlay: str, title: str = "") -> str:
 
     if overlay:
         vf += (
-            f",drawtext=fontfile={FONT_ARG}:text='{_esc(overlay)}':"
+            f",drawtext={font}:{overlay}:"
             f"fontcolor={s['fontcolor']}:fontsize={s['fontsize']}:"
             f"borderw={s['borderw']}:bordercolor={s['bordercolor']}:"
             f"box={1 if s['box'] else 0}:boxcolor={s['boxcolor']}:"
@@ -157,21 +168,36 @@ def compose(ep_dir: str | Path) -> Path:
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
         clip_list = []
+        font = _font_arg(tmp_dir)
 
         # 1. 每张图生成一段带缓慢推近的视频；首帧压上主题
         for i, scene in enumerate(scenes, 1):
             duration = scene["end"] - scene["start"]
             title = ep.meta.get("title", "") if i == 1 else ""
+            title_arg = _text_file(tmp_dir, f"_title_{i:02d}.txt", title) if title else ""
+            overlay = scene.get("overlay", "")
+            overlay_arg = _text_file(tmp_dir, f"_overlay_{i:02d}.txt", overlay) if overlay else ""
             clip = tmp_dir / f"clip_{i:02d}.mp4"
-            _run([
-                "ffmpeg", "-y", "-loglevel", "error",
-                "-i", str(scene["image"]),
-                "-vf", _clip_filter(duration, scene["overlay"], title),
-                "-frames:v", str(max(int(round(duration * FPS)), 1)),
-                "-c:v", "libx264", "-preset", "medium", "-crf", "20",
-                "-pix_fmt", "yuv420p", "-r", str(FPS),
-                str(clip),
-            ], ep.dir)
+
+            def render(title_arg: str = title_arg) -> None:
+                _run([
+                    "ffmpeg", "-y", "-loglevel", "error",
+                    "-i", str(scene["image"].resolve()),
+                    "-vf", _clip_filter(duration, overlay_arg, title_arg, font),
+                    "-frames:v", str(max(int(round(duration * FPS)), 1)),
+                    "-c:v", "libx264", "-preset", "medium", "-crf", "20",
+                    "-pix_fmt", "yuv420p", "-r", str(FPS),
+                    str(clip),
+                ], tmp_dir)
+
+            try:
+                render()
+            except RuntimeError:
+                if not title_arg:
+                    raise
+                print(f"[警告] 主题文字渲染失败，第 {i} 段改为不带主题重试")
+                render("")
+
             clip_list.append(clip)
             print(f"[片段] {i}/{len(scenes)}  {duration:.2f}s")
 
