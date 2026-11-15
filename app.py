@@ -3,6 +3,7 @@
 给不写代码的人用：双击启动脚本后，把对话文本贴进去，点一次生成即可。
 """
 
+import hashlib
 import json
 import os
 import queue
@@ -92,6 +93,44 @@ def next_episode_no(series_id: str) -> int:
     return max(nums, default=0) + 1
 
 
+def script_digest(title: str, lines: list[dict], speed: float) -> str:
+    """按「主题 + 台词 + 语速」算指纹，内容相同就落到同一集。"""
+    payload = json.dumps(
+        {
+            "title": title,
+            "speed": round(float(speed), 2),
+            "lines": [
+                [line["speaker"], re.sub(r"\s+", " ", line["text"]).strip()]
+                for line in lines
+            ],
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+    return hashlib.sha1(payload.encode("utf-8")).hexdigest()
+
+
+def find_reusable(series_id: str, digest: str) -> Path | None:
+    """找出内容与本次一致的已有剧集；旧版本没存指纹的按分镜内容重算。"""
+    episodes = SERIES_DIR / series_id / "episodes"
+    series_meta = json.loads((SERIES_DIR / series_id / "series.json").read_text(encoding="utf-8"))
+    default_speed = series_meta.get("tts_speed", 1.0)
+    for meta_path in sorted(episodes.glob("ep*/episode.json")):
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        stored = meta.get("script_hash")
+        if not stored:
+            saved = [line for scene in meta.get("scenes", []) for line in scene.get("lines", [])]
+            stored = script_digest(
+                meta.get("title", ""), saved, meta.get("tts_speed", default_speed)
+            )
+        if stored == digest:
+            return meta_path.parent
+    return None
+
+
 def load_script_file(path):
     """上传 .txt 后把内容填进文本框。"""
     if not path:
@@ -133,45 +172,58 @@ def generate(api_key, script_text, speed):
         yield "", None, "没有识别到台词，请按「顾客：英文台词」的格式填写", ""
         return
 
-    # 集数自动递增，主题从文本第一行自动识别
-    ep_no = next_episode_no(series_id)
-    ep_dir = SERIES_DIR / series_id / "episodes" / f"ep{ep_no:02d}"
+    # 内容一样就复用已有剧集，否则新建下一集
+    digest = script_digest(parsed_title, lines, speed)
+    reuse_dir = find_reusable(series_id, digest)
 
-    log = f"识别到 {len(lines)} 句台词，正在生成分镜……\n"
-    yield log, None, "正在生成分镜，请稍候……", str(ep_dir)
+    if reuse_dir:
+        ep_dir = reuse_dir
+        meta = json.loads((ep_dir / "episode.json").read_text(encoding="utf-8"))
+        final_title = meta.get("title", parsed_title or "情景对话")
+        log = (
+            f"识别到 {len(lines)} 句台词，与 {ep_dir.name} 内容一致，"
+            "复用已生成的分镜和素材。\n"
+        )
+        yield log, None, "复用已有素材，正在合成视频……", str(ep_dir)
+    else:
+        ep_no = next_episode_no(series_id)
+        ep_dir = SERIES_DIR / series_id / "episodes" / f"ep{ep_no:02d}"
 
-    series_meta = json.loads((SERIES_DIR / series_id / "series.json").read_text(encoding="utf-8"))
-    final_title = parsed_title or "情景对话"
-    scenes, note = build_scenes(
-        api_key=api_key.strip(),
-        title=final_title,
-        lines=lines,
-        series_desc=series_meta.get("description", ""),
-    )
-    log += note + "\n"
+        log = f"识别到 {len(lines)} 句台词，正在生成分镜……\n"
+        yield log, None, "正在生成分镜，请稍候……", str(ep_dir)
 
-    meta = {"title": final_title, "scenes": []}
-    for idx, scene in enumerate(scenes, 1):
-        scene_lines = []
-        for line in scene["lines"]:
-            item = {"speaker": line["speaker"], "text": line["text"], "gap": 0.8}
-            zh = (line.get("zh") or "").strip()
-            if zh:
-                item["subtitle"] = f'{line["text"]}\n{zh}'
-            scene_lines.append(item)
-        meta["scenes"].append({
-            "id": f"s{idx}",
-            "title": f"场景{idx}",
-            "hold": 1.0,
-            "image_prompt": scene["image_prompt"],
-            "overlay": "",
-            "lines": scene_lines,
-        })
+        series_meta = json.loads((SERIES_DIR / series_id / "series.json").read_text(encoding="utf-8"))
+        final_title = parsed_title or "情景对话"
+        scenes, note = build_scenes(
+            api_key=api_key.strip(),
+            title=final_title,
+            lines=lines,
+            series_desc=series_meta.get("description", ""),
+        )
+        log += note + "\n"
 
-    ep_dir.mkdir(parents=True, exist_ok=True)
-    (ep_dir / "episode.json").write_text(
-        json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+        meta = {"title": final_title, "script_hash": digest, "tts_speed": round(float(speed), 2), "scenes": []}
+        for idx, scene in enumerate(scenes, 1):
+            scene_lines = []
+            for line in scene["lines"]:
+                item = {"speaker": line["speaker"], "text": line["text"], "gap": 0.8}
+                zh = (line.get("zh") or "").strip()
+                if zh:
+                    item["subtitle"] = f'{line["text"]}\n{zh}'
+                scene_lines.append(item)
+            meta["scenes"].append({
+                "id": f"s{idx}",
+                "title": f"场景{idx}",
+                "hold": 1.0,
+                "image_prompt": scene["image_prompt"],
+                "overlay": "",
+                "lines": scene_lines,
+            })
+
+        ep_dir.mkdir(parents=True, exist_ok=True)
+        (ep_dir / "episode.json").write_text(
+            json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
 
     # 记住 Key 和语速，下次打开不用重填
     cfg = load_config()
@@ -196,7 +248,7 @@ def generate(api_key, script_text, speed):
             with redirect_stdout(_Writer()), redirect_stderr(_Writer()):
                 print(f"开始生成：{final_title}（{len(meta['scenes'])} 个场景）\n")
                 gen = QwenMediaGenerator(api_key=api_key.strip(), output_dir=str(ep_dir))
-                Episode(ep_dir, gen=gen, speed=float(speed)).build()
+                Episode(ep_dir, gen=gen, speed=float(speed)).build(resume=bool(reuse_dir))
                 print("\n合成视频中……")
                 out = compose(ep_dir)
             state["video"] = str(out)
