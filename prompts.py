@@ -49,6 +49,14 @@ SUPPORTING_PROMPTS = {
     "waiter": WAITER_PROMPT,
 }
 
+AIRPORT_AGENT_PROMPT = (
+    "固定配角：机场值机柜台工作人员，28岁左右，深棕色短发，五官端正，肤色自然，"
+    "身材匀称。固定装束：深蓝色航空制服外套、白色衬衫、深蓝色丝巾、胸前工牌、"
+    "深色西装裤。工牌与丝巾是标志性元素，任何画面都必须出现，不要换成围裙或其他服装。"
+)
+
+SUPPORTING_PROMPTS["airport_agent"] = AIRPORT_AGENT_PROMPT
+
 DEFAULT_SIZE = "1080*1920"
 
 

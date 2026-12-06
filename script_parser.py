@@ -14,18 +14,49 @@ MODEL = "qwen-plus"
 
 ROLE_CN = {"you": "顾客", "waiter": "服务员", "narrator": "旁白"}
 
+# 说话人别名：中文标签映射到系列里配置的音色 key
+_SPEAKER_LABELS = {
+    "you": ["乘客", "顾客", "旅客", "主角", "You", "Passenger"],
+    "waiter": [
+        "值机员", "服务员", "店员", "收银员", "客服", "安检员", "空乘",
+        "Waiter", "Staff", "Agent",
+    ],
+    "narrator": ["旁白", "画外音", "Narrator"],
+}
+
 # 说话人标签：支持「顾客」「顾客 You」「Waiter」等写法
-_LABEL = r"(?:顾客|服务员|店员|旁白|画外音|主角|You|Waiter|Narrator)"
+_LABEL = "(?:" + "|".join(
+    label for labels in _SPEAKER_LABELS.values() for label in labels
+) + ")"
 _SPEAKER_RE = re.compile(rf"({_LABEL}(?:\s+{_LABEL})?)\s*[：:]", re.IGNORECASE)
+
+# 括号里的辅助行：中文翻译保留，谐音直接丢弃
+_PAREN_RE = re.compile(r"^[（(].*[）)]$")
+_ZH_RE = re.compile(r"^[（(]\s*中文\s*[：:]\s*(.+?)\s*[）)]$")
 
 
 def _speaker_key(label: str) -> str:
     text = label.lower()
-    if "服务员" in text or "店员" in text or "waiter" in text:
-        return "waiter"
-    if "旁白" in text or "画外音" in text or "narrator" in text:
-        return "narrator"
+    for key, labels in _SPEAKER_LABELS.items():
+        if any(item.lower() in text for item in labels):
+            return key
     return "you"
+
+
+def _split_body(body: str) -> tuple[str, str]:
+    """把一句台词拆成英文正文和括号里的中文翻译。"""
+    english, zh = [], ""
+    for raw in body.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if _PAREN_RE.match(line):
+            match = _ZH_RE.match(line)
+            if match:
+                zh = match.group(1).strip()
+            continue  # 谐音等辅助行不参与配音和字幕
+        english.append(line)
+    return re.sub(r"\s+", " ", " ".join(english)).strip(), zh
 
 
 def parse_script(text: str) -> tuple[str, list[dict]]:
@@ -35,17 +66,26 @@ def parse_script(text: str) -> tuple[str, list[dict]]:
     if not matches:
         return "", []
 
-    # 第一句台词之前的内容视为标题，取最后一行
+    # 第一句台词之前的内容里取标题：优选用「考核情景 / 情景模拟」开头的那行
     prefix = [ln.strip() for ln in text[:matches[0].start()].strip().splitlines() if ln.strip()]
-    title = prefix[-1] if prefix else ""
-    title = re.sub(r"^情景模拟\s*[：:]?\s*", "", title).strip()
+    title = next(
+        (ln for ln in prefix if re.match(r"^(考核情景|情景模拟)", ln)),
+        prefix[0] if prefix else "",
+    )
+    title = re.sub(r"^(考核情景|情景模拟)\s*[①②③④⑤⑥⑦⑧⑨⑩\d]*\s*[：:]?\s*", "", title).strip()
+    title = re.sub(r"\s*[（(][^）)]*人对话[）)]\s*$", "", title).strip()
 
     lines = []
     for i, match in enumerate(matches):
         end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
-        body = re.sub(r"\s+", " ", text[match.end():end]).strip()
-        if body:
-            lines.append({"speaker": _speaker_key(match.group(1)), "text": body})
+        text_en, zh = _split_body(text[match.end():end])
+        if text_en:
+            lines.append({
+                "speaker": _speaker_key(match.group(1)),
+                "label": match.group(1).strip(),
+                "text": text_en,
+                "zh": zh,
+            })
     return title, lines
 
 
@@ -93,7 +133,11 @@ def _llm_scenes(api_key, title, lines, series_desc):
             if idx >= len(lines):
                 break
             zh = zh_item.get("zh", "") if isinstance(zh_item, dict) else str(zh_item)
-            items.append({"speaker": lines[idx]["speaker"], "text": lines[idx]["text"], "zh": zh.strip()})
+            items.append({
+                "speaker": lines[idx]["speaker"],
+                "text": lines[idx]["text"],
+                "zh": lines[idx].get("zh") or zh.strip(),  # 原文自带中文翻译优先
+            })
             idx += 1
         if prompt and items:
             scenes.append({"image_prompt": prompt, "lines": items})
@@ -102,7 +146,7 @@ def _llm_scenes(api_key, title, lines, series_desc):
 
 def _prompt(title, lines, series_desc):
     script = "\n".join(
-        f"{i}. [{ROLE_CN.get(line['speaker'], '顾客')}] {line['text']}"
+        f"{i}. [{line.get('label') or ROLE_CN.get(line['speaker'], '顾客')}] {line['text']}"
         for i, line in enumerate(lines, 1)
     )
     return f"""请根据下面的英语情景对话，输出分镜脚本 JSON。
@@ -135,7 +179,7 @@ def _fallback_scenes(title, lines, series_desc):
         chunk = lines[i:i + 2]
         names = []
         for line in chunk:
-            name = ROLE_CN.get(line["speaker"], "顾客")
+            name = line.get("label") or ROLE_CN.get(line["speaker"], "顾客")
             if name not in names:
                 names.append(name)
         who = "和".join(names)
@@ -146,7 +190,8 @@ def _fallback_scenes(title, lines, series_desc):
         scenes.append({
             "image_prompt": prompt,
             "lines": [
-                {"speaker": line["speaker"], "text": line["text"], "zh": ""} for line in chunk
+                {"speaker": line["speaker"], "text": line["text"], "zh": line.get("zh", "")}
+                for line in chunk
             ],
         })
     return scenes
