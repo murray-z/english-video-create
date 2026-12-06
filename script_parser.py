@@ -15,32 +15,39 @@ MODEL = "qwen-plus"
 ROLE_CN = {"you": "顾客", "waiter": "服务员", "narrator": "旁白"}
 
 # 说话人别名：中文标签映射到系列里配置的音色 key
+# 顺序很关键：长标签要排在短标签前面，否则「乘客A」会被「乘客」先匹配
 _SPEAKER_LABELS = {
-    "you": ["乘客", "顾客", "旅客", "主角", "You", "Passenger"],
+    "passenger_b": ["乘客B", "乘客 B", "Passenger B"],
+    "you": ["乘客A", "乘客 A", "乘客", "顾客", "旅客", "主角", "You", "Passenger"],
     "waiter": [
-        "值机员", "服务员", "店员", "收银员", "客服", "安检员", "空乘",
-        "Waiter", "Staff", "Agent",
+        "值机员", "安检员", "工作人员", "地勤", "服务员", "店员", "收银员",
+        "客服", "空乘", "Waiter", "Staff", "Agent",
     ],
     "narrator": ["旁白", "画外音", "Narrator"],
 }
 
-# 说话人标签：支持「顾客」「顾客 You」「Waiter」等写法
+# 说话人标签：支持「顾客」「顾客 You」「乘客A & B」等写法
 _LABEL = "(?:" + "|".join(
     label for labels in _SPEAKER_LABELS.values() for label in labels
 ) + ")"
-_SPEAKER_RE = re.compile(rf"({_LABEL}(?:\s+{_LABEL})?)\s*[：:]", re.IGNORECASE)
+_SPEAKER_RE = re.compile(
+    rf"({_LABEL}[A-Za-z]?(?:\s*(?:&|＆|和|、)\s*[A-Za-z])?)\s*[：:]", re.IGNORECASE
+)
 
-# 括号里的辅助行：中文翻译保留，谐音直接丢弃
+# 括号里的辅助行：中文翻译保留，谐音和舞台提示直接丢弃
 _PAREN_RE = re.compile(r"^[（(].*[）)]$")
 _ZH_RE = re.compile(r"^[（(]\s*中文\s*[：:]\s*(.+?)\s*[）)]$")
+_STAGE_RE = re.compile(r"^[（(][^）)]*[）)]\s*")
 
 
 def _speaker_key(label: str) -> str:
     text = label.lower()
+    best_key, best_len = "you", 0
     for key, labels in _SPEAKER_LABELS.items():
-        if any(item.lower() in text for item in labels):
-            return key
-    return "you"
+        for item in labels:
+            if item.lower() in text and len(item) > best_len:
+                best_key, best_len = key, len(item)
+    return best_key
 
 
 def _split_body(body: str) -> tuple[str, str]:
@@ -55,7 +62,7 @@ def _split_body(body: str) -> tuple[str, str]:
             if match:
                 zh = match.group(1).strip()
             continue  # 谐音等辅助行不参与配音和字幕
-        english.append(line)
+        english.append(_STAGE_RE.sub("", line))  # 去掉行首的（走上前）这类提示
     return re.sub(r"\s+", " ", " ".join(english)).strip(), zh
 
 

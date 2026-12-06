@@ -10,6 +10,7 @@
   "voices": {
     "narrator": "Maia",
     "you": "Cherry",
+    "passenger_b": "Serena",
     "waiter": "Serena"
   }
 }

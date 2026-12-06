@@ -57,6 +57,14 @@ AIRPORT_AGENT_PROMPT = (
 
 SUPPORTING_PROMPTS["airport_agent"] = AIRPORT_AGENT_PROMPT
 
+AIRPORT_AGENT_MALE_PROMPT = (
+    "固定配角：机场男性工作人员，30岁左右，黑色短发，五官端正，肤色自然，身材高壮。"
+    "固定装束：深蓝色制服外套、白色衬衫、深色领带、胸前工牌、深色西装裤。"
+    "工牌与领带是标志性元素，任何画面都必须出现，不要换成围裙或其他服装。"
+)
+
+SUPPORTING_PROMPTS["airport_agent_male"] = AIRPORT_AGENT_MALE_PROMPT
+
 DEFAULT_SIZE = "1080*1920"
 
 

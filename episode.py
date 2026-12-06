@@ -34,12 +34,13 @@ class Episode:
         self.size = self.series.get("image_size", DEFAULT_SIZE)
         # 语速优先用调用方传入的（页面上可调），否则用系列默认值
         self.speed = float(speed if speed is not None else self.series.get("tts_speed", 1.0))
-        self.voices = self.series.get("voices", {})
+        # 单集可以在 episode.json 里覆盖音色和配角形象
+        self.voices = {**self.series.get("voices", {}), **self.meta.get("voices", {})}
         self.character_prompt = CHARACTER_PROMPTS.get(
             self.series.get("character_style", "elder_woman"), CHARACTER_PROMPT
         )
         self.supporting_prompt = SUPPORTING_PROMPTS.get(
-            self.series.get("supporting_style", ""), ""
+            self.meta.get("supporting_style") or self.series.get("supporting_style", ""), ""
         )
 
         self.images_dir = self.dir / "images"
