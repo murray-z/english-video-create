@@ -31,26 +31,21 @@ jobs:
       - name: 打包 exe
         run: pyinstaller --noconfirm --clean build.spec
 
-      - name: 准备随包文件（系列素材 / 配置 / ffmpeg）
+      - name: 准备随包文件（工作目录 / 配置 / ffmpeg）
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $dest = "dist\EnglishVideo"
-          New-Item -ItemType Directory -Force -Path "$dest\series", "$dest\ffmpeg" | Out-Null
-
-          # 只带系列配置和角色参考图，不带历史成片
-          Get-ChildItem series -Directory | ForEach-Object {
-            $s = $_.Name
-            New-Item -ItemType Directory -Force -Path "$dest\series\$s\episodes" | Out-Null
-            Copy-Item "series\$s\series.json" "$dest\series\$s\series.json" -Force
-            if (Test-Path "series\$s\assets") {
-              Copy-Item "series\$s\assets" "$dest\series\$s\assets" -Recurse -Force
-            }
-          }
+          New-Item -ItemType Directory -Force -Path "$dest\episodes", "$dest\assets\portraits", "$dest\ffmpeg" | Out-Null
 
           # 安装包不预置 Key，首次使用时由使用者自己填写
-          $cfg = @{ api_key = ""; series_id = "02_restaurant"; tts_speed = 0.75 } | ConvertTo-Json
+          $cfg = @{ api_key = ""; tts_speed = 0.9 } | ConvertTo-Json
           [System.IO.File]::WriteAllText("$PWD\$dest\config.json", $cfg, (New-Object System.Text.UTF8Encoding($false)))
+
+          # 固定主角形象，保证所有视频里学习者一致
+          if (Test-Path "assets\protagonist.png") {
+            Copy-Item "assets\protagonist.png" "$dest\assets\protagonist.png" -Force
+          }
 
           # ffmpeg 用 BtbN GPL 构建，确保带 libass（字幕烧录）和 libx264
           $zip = "$env:RUNNER_TEMP\ffmpeg.zip"

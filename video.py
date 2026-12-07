@@ -1,7 +1,7 @@
 """用 ffmpeg 把已生成的图片 / 音频 / 字幕直接合成成片。
 
 用法：
-    python build_video.py series/02_restaurant/episodes/ep01_bill_and_pack
+    python video.py episodes/ep01
 """
 
 import shutil
@@ -97,7 +97,8 @@ def build_timeline(ep: Episode) -> tuple[list[dict], float]:
         start = cursor
         for line_idx, line in enumerate(scene.get("lines", []), 1):
             speaker = line["speaker"]
-            audio = ep.audio_dir / f"{prefix}_{line_idx:02d}_{speaker}.wav"
+            role_no = ep.role_index.get(speaker, 0)
+            audio = ep.audio_dir / f"{prefix}_{line_idx:02d}_r{role_no}.wav"
             if not audio.exists():
                 raise FileNotFoundError(f"缺少音频: {audio}")
             cursor += Episode._audio_duration(str(audio)) + line.get("gap", 0.0)

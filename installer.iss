@@ -1,5 +1,5 @@
 ﻿; 英语短视频生成器 - Windows 安装包脚本（Inno Setup 6）
-; 构建前需先执行 PyInstaller，并准备好 dist\EnglishVideo\（含 exe、series、ffmpeg）
+; 构建前需先执行 PyInstaller，并准备好 dist\EnglishVideo\（含 exe、ffmpeg；episodes/assets 会自动创建）
 
 #define AppName "英语短视频生成器"
 #ifndef AppVersion

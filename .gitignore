@@ -8,8 +8,11 @@ build/
 dist/
 
 # 生成的成片和素材，按需保留，不入库
-series/*/episodes/
+episodes/
 output/
 
 # 含 API Key，不要提交
 config.json
+
+# 生成的角色定妆图缓存
+assets/portraits/

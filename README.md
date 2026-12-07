@@ -6,9 +6,10 @@
 
 ## 功能
 
-- **自动分镜**：识别主题和说话人，自动拆分场景、写画面描述、补中文翻译
-- **角色统一**：同一系列所有场景沿用固定的角色参考图，形象不跑偏
-- **英文配音**：Qwen TTS 多音色，语速可调（默认 0.75，适合慢速跟读）
+- **任意场景**：不限定餐厅、机场等题材，对话里出现什么角色就生成什么角色
+- **自动分镜**：识别主题和角色，自动拆分场景、写画面描述、补中文翻译
+- **角色自动设定**：大模型为每个角色推断性别、年龄和固定着装，先生成定妆图，再用于所有场景，形象不跑偏
+- **英文配音**：Qwen TTS 多音色，按角色性别自动分配，语速可调
 - **一次产出**：场景插画、分段音频、整轨音频、SRT 中英字幕、分镜表、成片 MP4
 - **本地合成**：FFmpeg 完成缓推镜头、字幕烧录和音画对齐，不依赖第三方剪辑服务
 
@@ -45,7 +46,9 @@ Windows 已装 Python 的话可双击 `一键启动.bat`。
 |---|---|
 | 阿里云 API Key | 在[百炼控制台](https://bailian.console.aliyun.com/)创建；只保存在本机 `config.json`，下次自动带出 |
 | 对话文本 | 上传 `.txt` 或直接粘贴到输入框 |
-| 英文语速 | 0.5–1.2，默认 0.75；数值越小越慢 |
+| 角色 | 写清有哪些人物；文本里有 `角色：…` 行时会自动填入，可手动修改 |
+| 场景 | 画面环境；文本里有 `场景：/地点：…` 行时会自动填入，留空则由模型推断 |
+| 英文语速 | 0.5–1.2，默认 0.9；数值越小越慢 |
 
 点「开始生成」，看日志跑完即可，右侧会显示成片预览。
 
@@ -61,22 +64,25 @@ Windows 已装 Python 的话可双击 `一键启动.bat`。
 
 ```text
 情景模拟：结账与打包
-顾客 You：Excuse me. The bill, please.
-服务员 Waiter：Sure. How would you like to pay?
-顾客 You：Can I pay by card?
-服务员 Waiter：Of course. Here is the machine.
+顾客：Excuse me. The bill, please.
+服务员：Sure. How would you like to pay?
+顾客：Can I pay by card?
+服务员：Of course. Here is the machine.
 ```
 
-- 每句一行，格式为 `说话人：英文台词`
-- 说话人支持 `顾客 / 服务员 / 店员 / 旁白 / 画外音`，也认 `You / Waiter / Narrator`
-- 第一行的 `情景模拟：xxx` 会作为视频主题（也支持留空，自动取「情景对话」）
-- 中文翻译和画面描述由模型自动补全，不需要手写
+- 每句一行，格式为 `角色：英文台词`，角色名随你写（医生、老师、面试官、房东都可以）
+- 如果整行只有中文说明（如 `角色：乘客 & 值机员`、`考核重点：…`），会被自动跳过
+- 第一行的 `情景模拟：xxx` / `考核情景①：xxx` 会作为视频主题
+- 括号里的 `(中文：…)` 会直接用作字幕；`(谐音：…)` 会被忽略，不进配音也不进字幕
+- 没有写中文翻译时，由大模型自动补全
+
+小技巧：角色名带上字母区分同一类人，例如 `乘客A`、`乘客B`，会分配不同音色。
 
 ## 输出结构
 
 ```
-series/02_restaurant/episodes/ep03/
-├── episode.json      # 分镜数据（场景、台词、画面描述）
+episodes/ep03/
+├── episode.json      # 主题、角色设定、分镜与台词
 ├── images/           # 每个场景一张 1920×1080 插画
 ├── audio/            # 分段音频 + full_narration.wav 整轨音频
 ├── subtitles.srt     # 中英双语字幕，时间码已对齐
@@ -84,6 +90,8 @@ series/02_restaurant/episodes/ep03/
 └── final.mp4         # 成片
 ```
 
+角色形象保存在 `assets/portraits/characters.json`：同名同性别角色下次直接复用同一张定妆图，不重复生成。
+想让某个角色重新出图，删掉 `characters.json` 里对应条目和它的图片即可。
 集数自动递增，已完成的集不会被覆盖。
 
 ## 项目结构
@@ -91,29 +99,28 @@ series/02_restaurant/episodes/ep03/
 | 文件 | 作用 |
 |---|---|
 | `app.py` | Gradio 本地网页界面，唯一入口 |
-| `script_parser.py` | 对话文本解析 + 调大模型生成分镜和中文翻译 |
+| `script_parser.py` | 任意对话解析 + 调大模型生成角色设定、分镜和中文翻译 |
 | `media_generator.py` | `QwenMediaGenerator`：生图、TTS、变速封装 |
-| `episode.py` | `Episode`：按分镜生成图片、音频、字幕、整轨音轨、分镜表 |
+| `episode.py` | `Episode`：生成定妆图、场景图、音频、字幕、整轨音轨、分镜表 |
 | `video.py` | FFmpeg 合成成片（缓推、字幕烧录、音画对齐） |
 | `subtitle.py` | SRT 字幕生成 |
-| `prompts.py` | 画风、构图、角色提示词 |
-| `gen_character.py` | 生成新的系列角色形象模板（扩展系列时用） |
+| `prompts.py` | 画风、构图、角色与定妆图提示词 |
 | `build.spec` | PyInstaller 打包配置 |
 | `installer.iss` | Inno Setup 安装包脚本 |
 | `.github/workflows/build-windows.yml` | Windows 安装包云端构建流水线 |
-| `series/<系列>/series.json` | 系列配置：角色图、音色、语速、分辨率 |
-| `series/<系列>/assets/character.png` | 角色参考图 |
+| `episodes/` | 成片工作目录（首次运行自动创建） |
+| `assets/portraits/` | 角色定妆图缓存 |
 
 ## 自己构建 Windows 安装包
 
-CI（推荐，无需 Windows 电脑）：推送 `v*` 标签或手动触发 `workflow_dispatch`，流水线会装依赖、打 exe、塞入 series 与 FFmpeg、启动自检，再用 Inno Setup 生成安装包。
+CI（推荐，无需 Windows 电脑）：推送 `v*` 标签或手动触发 `workflow_dispatch`，流水线会装依赖、打 exe、塞入 FFmpeg、启动自检，再用 Inno Setup 生成安装包。
 
 本地 Windows 构建：
 
 ```powershell
 pip install -r requirements.txt pyinstaller
 pyinstaller --noconfirm --clean build.spec
-# 把 series/、config.json、ffmpeg\ffmpeg.exe 放进 dist\EnglishVideo\
+# 把 config.json、ffmpeg\ffmpeg.exe 放进 dist\EnglishVideo\
 & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer.iss
 ```
 
@@ -126,7 +133,7 @@ pyinstaller --noconfirm --clean build.spec
 
 ## 常见问题
 
-- **提示「没有识别到台词」**：检查是否每句都以 `说话人：` 开头
+- **提示「没有识别到台词」**：检查每句是否都是 `角色：英文台词`，且台词里确实有英文
 - **日志提示「已使用默认分镜」**：大模型调用失败（Key、额度或网络），流程会自动兜底继续
 - **端口 7860 被占用**：关掉占用该端口的程序后重启
 - **生成的视频没有声音**：确认 FFmpeg 可用；安装包自带，源码运行需 `ffmpeg -version` 能跑通

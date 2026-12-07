@@ -27,9 +27,9 @@ for _stream in (sys.stdout, sys.stderr):
 
 import gradio as gr
 
-from episode import Episode
+from episode import CharacterStore, Episode
 from media_generator import QwenMediaGenerator
-from script_parser import build_scenes, parse_script
+from script_parser import build_scenes, extract_hints, parse_script
 from video import compose
 
 
@@ -50,8 +50,10 @@ def _use_bundled_ffmpeg(base: Path) -> None:
 
 ROOT = _app_dir()
 _use_bundled_ffmpeg(ROOT)
-SERIES_DIR = ROOT / "series"
+EPISODES_DIR = ROOT / "episodes"
+PORTRAITS_DIR = ROOT / "assets" / "portraits"
 CONFIG_PATH = ROOT / "config.json"
+IMAGE_SIZE = "1920*1080"
 
 EXAMPLE_SCRIPT = """情景模拟：结账与打包
 顾客 You：Excuse me. The bill, please.
@@ -75,21 +77,9 @@ def save_config(cfg: dict) -> None:
     CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def series_choices() -> list[tuple[str, str]]:
-    """返回 [(系列显示名, 系列目录名)]。"""
-    choices = []
-    for p in sorted(SERIES_DIR.glob("*/series.json")):
-        try:
-            data = json.loads(p.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            continue
-        choices.append((data.get("name", p.parent.name), p.parent.name))
-    return choices
-
-
-def next_episode_no(series_id: str) -> int:
-    episodes = SERIES_DIR / series_id / "episodes"
-    nums = [int(m.group(1)) for p in episodes.glob("ep*") if (m := re.match(r"ep(\d+)", p.name))]
+def next_episode_no() -> int:
+    EPISODES_DIR.mkdir(parents=True, exist_ok=True)
+    nums = [int(m.group(1)) for p in EPISODES_DIR.glob("ep*") if (m := re.match(r"ep(\d+)", p.name))]
     return max(nums, default=0) + 1
 
 
@@ -110,12 +100,9 @@ def script_digest(title: str, lines: list[dict], speed: float) -> str:
     return hashlib.sha1(payload.encode("utf-8")).hexdigest()
 
 
-def find_reusable(series_id: str, digest: str) -> Path | None:
+def find_reusable(digest: str) -> Path | None:
     """找出内容与本次一致的已有剧集；旧版本没存指纹的按分镜内容重算。"""
-    episodes = SERIES_DIR / series_id / "episodes"
-    series_meta = json.loads((SERIES_DIR / series_id / "series.json").read_text(encoding="utf-8"))
-    default_speed = series_meta.get("tts_speed", 1.0)
-    for meta_path in sorted(episodes.glob("ep*/episode.json")):
+    for meta_path in sorted(EPISODES_DIR.glob("ep*/episode.json")):
         try:
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
@@ -123,35 +110,50 @@ def find_reusable(series_id: str, digest: str) -> Path | None:
         stored = meta.get("script_hash")
         if not stored:
             saved = [line for scene in meta.get("scenes", []) for line in scene.get("lines", [])]
-            stored = script_digest(
-                meta.get("title", ""), saved, meta.get("tts_speed", default_speed)
-            )
+            stored = script_digest(meta.get("title", ""), saved, meta.get("tts_speed", 1.0))
         if stored == digest:
             return meta_path.parent
     return None
 
 
-def load_script_file(path):
-    """上传 .txt 后把内容填进文本框。"""
+def load_script_file(path, roles_value, scene_value):
+    """上传 .txt 后填入对话文本框，并顺手把角色/场景框补上。"""
     if not path:
-        return gr.update()
+        return gr.update(), gr.update(), gr.update()
     try:
-        return Path(path).read_text(encoding="utf-8", errors="ignore")
+        text = Path(path).read_text(encoding="utf-8", errors="ignore")
     except OSError as exc:
-        return f"读取失败：{exc}"
+        return f"读取失败：{exc}", gr.update(), gr.update()
+    roles_new, scene_new = fill_hints(text, roles_value, scene_value)
+    return text, roles_new, scene_new
 
 
-def _default_series() -> str:
-    """系列不让人选，默认用 config 里指定的，没有就用第一个。"""
-    cfg = load_config()
-    series_id = cfg.get("series_id", "")
-    if series_id and (SERIES_DIR / series_id / "series.json").exists():
-        return series_id
-    choices = series_choices()
-    return choices[0][1] if choices else ""
+def fill_hints(text, roles_value, scene_value):
+    """从对话文本里自动提取「角色 / 场景」，只填空着的框，不覆盖手改内容。"""
+    hints = extract_hints(text or "")
+    roles_new = (roles_value or "").strip() or hints["roles"]
+    scene_new = (scene_value or "").strip() or hints["scene"]
+    return roles_new, scene_new
 
 
-def generate(api_key, script_text, speed):
+def extract_hints_clicked(text, roles_value, scene_value):
+    """点按钮时强制用文本里的说明覆盖，并返回提示信息。"""
+    if not (text or "").strip():
+        return roles_value, scene_value, "请先粘贴对话文本"
+    hints = extract_hints(text)
+    roles_new = hints["roles"] or roles_value
+    scene_new = hints["scene"] or scene_value
+    parts = []
+    if hints["roles"]:
+        parts.append(f"角色：{hints['roles']}")
+    if hints["scene"]:
+        parts.append(f"场景：{hints['scene']}")
+    if parts:
+        return roles_new, scene_new, "已提取 " + "；".join(parts) + "，可以按需要修改"
+    return roles_new, scene_new, "没找到可提取的内容，请直接在上方两个框里填写"
+
+
+def generate(api_key, script_text, roles_hint, scene_hint, speed):
     if not (api_key or "").strip():
         yield "", None, "请先填写阿里云 API Key", ""
         return
@@ -162,19 +164,14 @@ def generate(api_key, script_text, speed):
         yield "", None, "未检测到 ffmpeg，请先安装后再运行（Mac: brew install ffmpeg）", ""
         return
 
-    series_id = _default_series()
-    if not series_id:
-        yield "", None, "series/ 下没有找到系列配置", ""
-        return
-
     parsed_title, lines = parse_script(script_text)
     if not lines:
-        yield "", None, "没有识别到台词，请按「顾客：英文台词」的格式填写", ""
+        yield "", None, "没有识别到台词，请按「角色：英文台词」的格式填写", ""
         return
 
     # 内容一样就复用已有剧集，否则新建下一集
     digest = script_digest(parsed_title, lines, speed)
-    reuse_dir = find_reusable(series_id, digest)
+    reuse_dir = find_reusable(digest)
 
     if reuse_dir:
         ep_dir = reuse_dir
@@ -186,23 +183,48 @@ def generate(api_key, script_text, speed):
         )
         yield log, None, "复用已有素材，正在合成视频……", str(ep_dir)
     else:
-        ep_no = next_episode_no(series_id)
-        ep_dir = SERIES_DIR / series_id / "episodes" / f"ep{ep_no:02d}"
+        ep_no = next_episode_no()
+        ep_dir = EPISODES_DIR / f"ep{ep_no:02d}"
 
         log = f"识别到 {len(lines)} 句台词，正在生成分镜……\n"
         yield log, None, "正在生成分镜，请稍候……", str(ep_dir)
 
-        series_meta = json.loads((SERIES_DIR / series_id / "series.json").read_text(encoding="utf-8"))
         final_title = parsed_title or "情景对话"
-        scenes, note = build_scenes(
+        # 文本框可能没被前端事件填上，这里再用原文兜底一次
+        auto = extract_hints(script_text)
+        roles_hint = (roles_hint or "").strip() or auto["roles"]
+        scene_hint = (scene_hint or "").strip() or auto["scene"]
+        if roles_hint or scene_hint:
+            log += f"角色设定：{roles_hint or '由模型推断'}；场景：{scene_hint or '由模型推断'}\n"
+
+        # 之前生成过的角色，把原设定一起交给大模型，免得分镜里写出另一套形象
+        characters = CharacterStore(PORTRAITS_DIR)
+        saved_desc = characters.describe(list(dict.fromkeys(line["speaker"] for line in lines)))
+        if saved_desc:
+            prefix = f"{roles_hint}；沿用已保存形象：" if roles_hint.strip() else "沿用已保存形象："
+            roles_hint = prefix + saved_desc
+
+        roles, scenes, note = build_scenes(
             api_key=api_key.strip(),
             title=final_title,
             lines=lines,
-            series_desc=series_meta.get("description", ""),
+            roles_hint=roles_hint,
+            scene_hint=scene_hint,
         )
         log += note + "\n"
 
-        meta = {"title": final_title, "script_hash": digest, "tts_speed": round(float(speed), 2), "scenes": []}
+        reused = characters.apply(roles)
+        if reused:
+            log += f"复用已保存的角色形象：{'、'.join(reused)}\n"
+
+        meta = {
+            "title": final_title,
+            "script_hash": digest,
+            "tts_speed": round(float(speed), 2),
+            "image_size": IMAGE_SIZE,
+            "roles": roles,
+            "scenes": [],
+        }
         for idx, scene in enumerate(scenes, 1):
             scene_lines = []
             for line in scene["lines"]:
@@ -216,6 +238,7 @@ def generate(api_key, script_text, speed):
                 "title": f"场景{idx}",
                 "hold": 1.0,
                 "image_prompt": scene["image_prompt"],
+                "characters": scene.get("characters", []),
                 "overlay": "",
                 "lines": scene_lines,
             })
@@ -228,7 +251,6 @@ def generate(api_key, script_text, speed):
     # 记住 Key 和语速，下次打开不用重填
     cfg = load_config()
     cfg["api_key"] = api_key.strip()
-    cfg["series_id"] = series_id
     cfg["tts_speed"] = float(speed)
     save_config(cfg)
 
@@ -248,7 +270,9 @@ def generate(api_key, script_text, speed):
             with redirect_stdout(_Writer()), redirect_stderr(_Writer()):
                 print(f"开始生成：{final_title}（{len(meta['scenes'])} 个场景）\n")
                 gen = QwenMediaGenerator(api_key=api_key.strip(), output_dir=str(ep_dir))
-                Episode(ep_dir, gen=gen, speed=float(speed)).build(resume=bool(reuse_dir))
+                Episode(
+                    ep_dir, gen=gen, speed=float(speed), cache_dir=PORTRAITS_DIR
+                ).build(resume=bool(reuse_dir))
                 print("\n合成视频中……")
                 out = compose(ep_dir)
             state["video"] = str(out)
@@ -303,15 +327,7 @@ def open_output(ep_dir):
 
 def build_ui() -> gr.Blocks:
     cfg = load_config()
-    default_series = _default_series()
-
-    # 语速默认跟随系列配置，之后以用户上次调过的为准
-    default_speed = 0.75
-    if default_series:
-        series_meta = json.loads((SERIES_DIR / default_series / "series.json").read_text(encoding="utf-8"))
-        default_speed = float(series_meta.get("tts_speed", 0.75))
-    if cfg.get("tts_speed"):
-        default_speed = float(cfg["tts_speed"])
+    default_speed = float(cfg.get("tts_speed") or 0.9)
 
     with gr.Blocks(title="英语短视频生成器") as demo:
         gr.Markdown(
@@ -334,9 +350,25 @@ def build_ui() -> gr.Blocks:
             lines=14,
             placeholder=EXAMPLE_SCRIPT,
         )
+        with gr.Row():
+            roles_box = gr.Textbox(
+                label="角色（自动提取，可修改）",
+                lines=2,
+                placeholder="例如：乘客、机场值机员",
+                info="写清楚有哪几个人物，人物形象和音色会按这里生成",
+            )
+            scene_box = gr.Textbox(
+                label="场景（自动提取，可修改）",
+                lines=2,
+                placeholder="例如：机场航站楼出发大厅、值机柜台",
+                info="画面环境按这里绘制；留空则由模型按对话推断",
+            )
+        extract_btn = gr.Button("从对话中提取角色和场景", size="sm")
+        extract_status = gr.Markdown()
         gr.Markdown(
-            "格式要求：每句一行，`说话人：英文台词`。说话人可写「顾客 / 服务员 / 旁白」，"
-            "第一行可用 `情景模拟：主题` 指定主题。中文翻译和画面描述会自动生成。"
+            "格式要求：每句一行，`角色：英文台词`。角色名随你写（医生、老师、面试官都行），"
+            "第一行可用 `情景模拟：主题` 指定主题。括号里的 `(中文：…)` 会直接用作字幕，"
+            "`(谐音：…)` 会被忽略。角色形象、音色、画面描述和中文翻译都会自动生成。"
         )
 
         speed = gr.Slider(
@@ -354,10 +386,25 @@ def build_ui() -> gr.Blocks:
         last_dir = gr.State("")
         open_btn = gr.Button("打开输出文件夹")
 
-        script_file.change(load_script_file, inputs=script_file, outputs=script_text)
+        script_file.change(
+            load_script_file,
+            inputs=[script_file, roles_box, scene_box],
+            outputs=[script_text, roles_box, scene_box],
+        )
+        # 粘贴或输入时实时提取，input 比 change 更及时（change 要等失焦）
+        script_text.input(
+            fill_hints,
+            inputs=[script_text, roles_box, scene_box],
+            outputs=[roles_box, scene_box],
+        )
+        extract_btn.click(
+            extract_hints_clicked,
+            inputs=[script_text, roles_box, scene_box],
+            outputs=[roles_box, scene_box, extract_status],
+        )
         generate_btn.click(
             generate,
-            inputs=[api_key, script_text, speed],
+            inputs=[api_key, script_text, roles_box, scene_box, speed],
             outputs=[log, video, status, last_dir],
         )
         open_btn.click(open_output, inputs=last_dir, outputs=status)
@@ -381,5 +428,4 @@ if __name__ == "__main__":
         server_name="127.0.0.1",
         server_port=7860,
         allowed_paths=[str(ROOT)],
-        show_api=False,
     )

@@ -1,5 +1,9 @@
-"""单集素材构建：读取 episode.json，自动产出图片 / 音频 / SRT / 分镜表。"""
+"""单集素材构建：读取 episode.json，自动产出角色定妆图 / 场景图 / 音频 / SRT / 分镜表。
 
+角色形象与音色都来自 episode.json 的 roles，不再依赖任何预置系列配置。
+"""
+
+import hashlib
 import json
 import os
 import re
@@ -8,13 +12,79 @@ from pathlib import Path
 
 from media_generator import QwenMediaGenerator
 from prompts import (
-    CHARACTER_PROMPT,
-    CHARACTER_PROMPTS,
     DEFAULT_SIZE,
-    SUPPORTING_PROMPTS,
+    build_portrait_prompt,
     build_scene_prompt,
 )
 from subtitle import write_srt
+
+
+class CharacterStore:
+    """跨集复用角色形象：记住角色的固定外观和定妆图，同名角色不再重复生成。"""
+
+    def __init__(self, portrait_dir: str | Path):
+        self.dir = Path(portrait_dir)
+        self.path = self.dir / "characters.json"
+
+    @staticmethod
+    def key(role: dict) -> str:
+        return f"{role.get('name', '')}|{role.get('gender', 'female')}"
+
+    def load(self) -> dict:
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def lookup(self, role: dict) -> dict | None:
+        return self.load().get(self.key(role))
+
+    def remember(self, role: dict, portrait: Path | None) -> None:
+        """记录角色外观；内容没变化时不重复写盘。"""
+        entry = {
+            "name": role.get("name", ""),
+            "gender": role.get("gender", "female"),
+            "age": role.get("age", ""),
+            "appearance": role.get("appearance", ""),
+            "portrait": portrait.name if portrait else "",
+        }
+        data = self.load()
+        if data.get(self.key(role)) == entry:
+            return
+        data[self.key(role)] = entry
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def apply(self, roles: list[dict]) -> list[str]:
+        """把已保存的外观套回本次角色表，返回复用的角色名。"""
+        data = self.load()
+        reused = []
+        for role in roles:
+            if role.get("narrator") or role.get("protagonist"):
+                continue
+            saved = data.get(self.key(role))
+            if not saved or not saved.get("appearance"):
+                continue
+            role["age"] = saved.get("age") or role.get("age", "")
+            role["appearance"] = saved["appearance"]
+            reused.append(role.get("name", ""))
+        return reused
+
+    def describe(self, names: list[str]) -> str:
+        """给大模型的提示：已生成过的角色沿用原设定，保证分镜写的形象一致。"""
+        data = self.load()
+        parts = []
+        for name in names:
+            saved = next(
+                (item for item in data.values() if item.get("name") == name and item.get("appearance")),
+                None,
+            )
+            if not saved:
+                continue
+            gender = "男" if saved.get("gender") == "male" else "女"
+            parts.append(f"{name}（{gender}，{saved.get('age', '')}，{saved['appearance']}）")
+        return "；".join(parts)
 
 
 class Episode:
@@ -23,25 +93,19 @@ class Episode:
         episode_dir: str | Path,
         gen: QwenMediaGenerator | None = None,
         speed: float | None = None,
+        cache_dir: str | Path | None = None,
     ):
         self.dir = Path(episode_dir).resolve()
         self.meta = json.loads((self.dir / "episode.json").read_text(encoding="utf-8"))
+        self.size = self.meta.get("image_size", DEFAULT_SIZE)
+        self.speed = float(speed if speed is not None else self.meta.get("tts_speed", 1.0))
 
-        # 系列目录 = episodes/ 的上一级
-        series_dir = self.dir.parent.parent
-        self.series = json.loads((series_dir / "series.json").read_text(encoding="utf-8"))
-        self.character = series_dir / self.series["character"]
-        self.size = self.series.get("image_size", DEFAULT_SIZE)
-        # 语速优先用调用方传入的（页面上可调），否则用系列默认值
-        self.speed = float(speed if speed is not None else self.series.get("tts_speed", 1.0))
-        # 单集可以在 episode.json 里覆盖音色和配角形象
-        self.voices = {**self.series.get("voices", {}), **self.meta.get("voices", {})}
-        self.character_prompt = CHARACTER_PROMPTS.get(
-            self.series.get("character_style", "elder_woman"), CHARACTER_PROMPT
-        )
-        self.supporting_prompt = SUPPORTING_PROMPTS.get(
-            self.meta.get("supporting_style") or self.series.get("supporting_style", ""), ""
-        )
+        self.roles = self.meta.get("roles", [])
+        self.role_map = {role["name"]: role for role in self.roles}
+        self.role_index = {name: i for i, name in enumerate(self.role_map)}
+        # 定妆图按内容哈希缓存，跨集重复出现的角色不用重新生成
+        self.cache_dir = Path(cache_dir) if cache_dir else self.dir.parent.parent / "assets" / "portraits"
+        self.characters = CharacterStore(self.cache_dir)
 
         self.images_dir = self.dir / "images"
         self.audio_dir = self.dir / "audio"
@@ -51,11 +115,29 @@ class Episode:
 
     def build(self, dry_run: bool = False, resume: bool = False) -> None:
         if dry_run:
-            print(f"[dry-run] 角色参考图: {self.character}")
+            for role in self.roles:
+                print(f"[dry-run] 角色: {role['name']}（{role.get('voice', '')}）")
             print(f"[dry-run] 输出分辨率: {self.size}\n")
 
         self.images_dir.mkdir(parents=True, exist_ok=True)
         self.audio_dir.mkdir(parents=True, exist_ok=True)
+
+        portraits = {}
+        if not dry_run:
+            # 项目自带的主角形象，保证所有视频里的学习者长得一样
+            fixed_protagonist = self.cache_dir.parent / "protagonist.png"
+            for role in self.roles:
+                if role.get("narrator"):  # 画外音不生成形象
+                    continue
+                if (
+                    role.get("protagonist")
+                    and role.get("gender") == "female"
+                    and fixed_protagonist.exists()
+                ):
+                    portraits[role["name"]] = fixed_protagonist
+                    print(f"[定妆] 主角 {role['name']} 使用项目固定形象")
+                    continue
+                portraits[role["name"]] = self._portrait(role)
 
         cursor = 0.0
         srt_entries = []
@@ -67,15 +149,19 @@ class Episode:
             prefix = f"{idx:02d}_{scene_id}"
             scene_start = cursor
 
-            # 1. 图片
+            # 1. 场景图：用出场角色的定妆图做参考，保持长相和服装一致
             image_name = f"{prefix}.png"
             image_path = self.images_dir / image_name
             if not dry_run and not (resume and image_path.exists()):
+                names = scene.get("characters") or [line["speaker"] for line in scene.get("lines", [])]
+                # 画面描述里可能顺带提到没列进 characters 的角色，也要给形象，否则会被画错
+                mentioned = {role["name"] for role in self.roles if role["name"] in scene["image_prompt"]}
+                involved = [role for role in self.roles if role["name"] in set(names) | mentioned]
+                ref_names = list(dict.fromkeys([*names, *[n for n in mentioned if n in portraits]]))
+                references = [str(portraits[name]) for name in ref_names if portraits.get(name)]
                 self.gen.gen_image(
-                    prompt=build_scene_prompt(
-                        scene["image_prompt"], self.character_prompt, self.supporting_prompt
-                    ),
-                    image=str(self.character),
+                    prompt=build_scene_prompt(scene["image_prompt"], involved),
+                    image=references or None,  # 多角色时传多张定妆图
                     size=self.size,
                     prompt_extend=True,
                     filename=str(image_path),
@@ -85,11 +171,14 @@ class Episode:
             # 2. 台词音频 + 字幕
             for line_idx, line in enumerate(scene.get("lines", []), 1):
                 speaker = line["speaker"]
-                voice = line.get("voice") or self.voices.get(speaker, "Cherry")
-                audio_name = f"{prefix}_{line_idx:02d}_{speaker}.wav"
+                role = self.role_map.get(speaker, {})
+                voice = line.get("voice") or role.get("voice") or "Cherry"
+                # 文件名只用 ASCII，避免 Windows 下 ffmpeg 处理中文路径出问题
+                audio_name = f"{prefix}_{line_idx:02d}_r{self.role_index.get(speaker, 0)}.wav"
 
                 if dry_run:
                     duration = self._estimate_duration(line["text"])
+                    audio_path = None
                 else:
                     audio_path = self.audio_dir / audio_name
                     if not (resume and audio_path.exists()):
@@ -119,6 +208,7 @@ class Episode:
                 "end": cursor,
                 "title": scene.get("title", scene_id),
                 "overlay": scene.get("overlay", ""),
+                "characters": scene.get("characters", []),
             })
 
         if not dry_run:
@@ -133,6 +223,30 @@ class Episode:
         print(f"分镜表: {self.dir / 'storyboard.md'}")
 
     # ------------------------------------------------------------------
+
+    def _portrait(self, role: dict) -> Path | None:
+        """生成（或复用缓存）角色定妆图。失败时降级为无参考图，不中断流程。"""
+        key = hashlib.sha1(
+            f"{role.get('gender', '')}|{role.get('age', '')}|{role.get('appearance', '')}".encode("utf-8")
+        ).hexdigest()[:12]
+        path = self.cache_dir / f"{key}.png"
+        if path.exists():
+            self.characters.remember(role, path)
+            return path
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            self.gen.gen_image(
+                prompt=build_portrait_prompt(role),
+                size=self.size,
+                prompt_extend=True,
+                filename=str(path),
+            )
+            self.characters.remember(role, path)
+            print(f"[定妆] {role['name']} → {path.name}")
+            return path
+        except Exception as exc:
+            print(f"[警告] 定妆图生成失败（{role['name']}）：{type(exc).__name__}，改用纯文字描述")
+            return None
 
     @staticmethod
     def _merge_audio(clips: list[tuple[float, str]], total: float, out_path: Path) -> None:
@@ -159,32 +273,34 @@ class Episode:
             w.writeframes(bytes(buf))
 
     def _write_storyboard(self, rows: list[dict], total: float) -> None:
+        roles = "、".join(
+            f"{role['name']}（{'男' if role.get('gender') == 'male' else '女'}，{role.get('voice', '')}）"
+            for role in self.roles
+        )
         lines = [
             f"# {self.meta.get('title', self.dir.name)}",
             "",
-            f"- 系列：{self.series.get('name', '')}",
+            f"- 角色：{roles}",
             f"- 总时长：{self._fmt(total)}",
-            f"- 图片规格：{self.size}（剪映项目选 1080P / 9:16 / 30fps）",
+            f"- 图片规格：{self.size}，30fps",
             "",
-            "| # | 时间 | 时长 | 图片 | 画面 | 叠加文字 |",
+            "| # | 时间 | 时长 | 图片 | 出场角色 | 叠加文字 |",
             "|---|---|---|---|---|---|",
         ]
         for r in rows:
             lines.append(
                 f"| {r['prefix'].split('_')[0]} | {self._fmt(r['start'])} - {self._fmt(r['end'])} "
                 f"| {r['end'] - r['start']:.1f}s | images/{r['image']} "
-                f"| {r['title']} | {r['overlay']} |"
+                f"| {'、'.join(r['characters'])} | {r['overlay']} |"
             )
         lines += [
             "",
             "## 剪辑说明",
-            "1. 新建项目：9:16 / 1080P / 30fps",
-            "2. 按表格顺序拖入 images/，**每张图时长必须按上表的「时长」拉长**（默认 5 秒不够）",
+            "1. 新建项目：1920×1080 / 30fps",
+            "2. 按表格顺序拖入 images/，**每张图时长按上表的「时长」拉长**",
             "3. 拖入 audio/full_narration.wav 一条整轨音频到 00:00（已含停顿，原样对齐）",
             "4. 文本 → 导入字幕 → 选择 subtitles.srt（自动对齐时间码）",
-            "5. 每张图片加 1.0→1.06 的缓推关键帧，避免画面像 PPT",
-            "6. 转场统一用「叠化」，时长 0.3s",
-            "7. 开头 3 秒叠加「叠加文字」，字号不小于画面高度 8%",
+            "5. 转场统一用「叠化」，时长 0.3s",
         ]
         (self.dir / "storyboard.md").write_text("\n".join(lines), encoding="utf-8")
 
