@@ -29,7 +29,12 @@ import gradio as gr
 
 from episode import CharacterStore, Episode
 from media_generator import QwenMediaGenerator
-from script_parser import build_scenes, extract_hints, parse_script
+from script_parser import (
+    analyze_script,
+    assign_voices,
+    hints_ai,
+    match_saved_roles_ai,
+)
 from video import compose
 
 
@@ -116,33 +121,28 @@ def find_reusable(digest: str) -> Path | None:
     return None
 
 
-def load_script_file(path, roles_value, scene_value):
-    """上传 .txt 后填入对话文本框，并顺手把角色/场景框补上。"""
+def load_script_file(path):
+    """上传 .txt 后把内容填进对话框。"""
     if not path:
-        return gr.update(), gr.update(), gr.update()
+        return gr.update()
     try:
-        text = Path(path).read_text(encoding="utf-8", errors="ignore")
+        return Path(path).read_text(encoding="utf-8", errors="ignore")
     except OSError as exc:
-        return f"读取失败：{exc}", gr.update(), gr.update()
-    roles_new, scene_new = fill_hints(text, roles_value, scene_value)
-    return text, roles_new, scene_new
+        return f"读取失败：{exc}"
 
 
-def fill_hints(text, roles_value, scene_value):
-    """从对话文本里自动提取「角色 / 场景」，只填空着的框，不覆盖手改内容。"""
-    hints = extract_hints(text or "")
-    roles_new = (roles_value or "").strip() or hints["roles"]
-    scene_new = (scene_value or "").strip() or hints["scene"]
-    return roles_new, scene_new
-
-
-def extract_hints_clicked(text, roles_value, scene_value):
-    """点按钮时强制用文本里的说明覆盖，并返回提示信息。"""
+def extract_hints_clicked(text, roles_value, scene_value, api_key):
+    """点按钮时让大模型提取「角色 / 场景」，只填空着的框，不覆盖手改内容。"""
     if not (text or "").strip():
         return roles_value, scene_value, "请先粘贴对话文本"
-    hints = extract_hints(text)
-    roles_new = hints["roles"] or roles_value
-    scene_new = hints["scene"] or scene_value
+    if not (api_key or "").strip():
+        return roles_value, scene_value, "请先填写阿里云 API Key"
+    try:
+        hints = hints_ai(api_key.strip(), text)
+    except Exception as exc:
+        return roles_value, scene_value, f"提取失败（{type(exc).__name__}）：{exc}"
+    roles_new = (roles_value or "").strip() or hints["roles"]
+    scene_new = (scene_value or "").strip() or hints["scene"]
     parts = []
     if hints["roles"]:
         parts.append(f"角色：{hints['roles']}")
@@ -164,10 +164,27 @@ def generate(api_key, script_text, roles_hint, scene_hint, speed):
         yield "", None, "未检测到 ffmpeg，请先安装后再运行（Mac: brew install ffmpeg）", ""
         return
 
-    parsed_title, lines = parse_script(script_text)
-    if not lines:
-        yield "", None, "没有识别到台词，请按「角色：英文台词」的格式填写", ""
+    # 剧本理解和分镜全部由大模型完成：台词、角色、场景切分都用下标绑定，
+    # 不做名字字符串匹配，也不按固定格式套正则
+    yield "", None, "正在理解对话文本……", ""
+
+    try:
+        plan = analyze_script(
+            api_key.strip(),
+            script_text,
+            roles_hint=(roles_hint or "").strip(),
+            scene_hint=(scene_hint or "").strip(),
+        )
+    except Exception as exc:  # 解析是整条链路的前提，失败就直接告诉用户
+        yield "", None, (
+            f"AI 解析失败（{type(exc).__name__}）：{exc}\n"
+            "请检查网络和 API Key 后重试；出图和配音也要联网，没有离线模式。"
+        ), ""
         return
+
+    parsed_title = plan["title"]
+    lines, roles, scenes = plan["lines"], plan["roles"], plan["scenes"]
+    parse_note = f"{plan['note']}\n" if plan.get("note") else ""
 
     # 内容一样就复用已有剧集，否则新建下一集
     digest = script_digest(parsed_title, lines, speed)
@@ -177,7 +194,7 @@ def generate(api_key, script_text, roles_hint, scene_hint, speed):
         ep_dir = reuse_dir
         meta = json.loads((ep_dir / "episode.json").read_text(encoding="utf-8"))
         final_title = meta.get("title", parsed_title or "情景对话")
-        log = (
+        log = parse_note + (
             f"识别到 {len(lines)} 句台词，与 {ep_dir.name} 内容一致，"
             "复用已生成的分镜和素材。\n"
         )
@@ -186,35 +203,24 @@ def generate(api_key, script_text, roles_hint, scene_hint, speed):
         ep_no = next_episode_no()
         ep_dir = EPISODES_DIR / f"ep{ep_no:02d}"
 
-        log = f"识别到 {len(lines)} 句台词，正在生成分镜……\n"
+        log = parse_note + (
+            f"识别到 {len(lines)} 句台词、{len(roles)} 个角色、{len(scenes)} 个画面。\n"
+        )
         yield log, None, "正在生成分镜，请稍候……", str(ep_dir)
 
         final_title = parsed_title or "情景对话"
-        # 文本框可能没被前端事件填上，这里再用原文兜底一次
-        auto = extract_hints(script_text)
-        roles_hint = (roles_hint or "").strip() or auto["roles"]
-        scene_hint = (scene_hint or "").strip() or auto["scene"]
-        if roles_hint or scene_hint:
-            log += f"角色设定：{roles_hint or '由模型推断'}；场景：{scene_hint or '由模型推断'}\n"
 
-        # 之前生成过的角色，把原设定一起交给大模型，免得分镜里写出另一套形象
+        # 之前生成过的角色沿用原形象，但先让模型确认是不是同一个人，
+        # 否则不同剧本里的「前台」「顾客」会互相串用形象
         characters = CharacterStore(PORTRAITS_DIR)
-        saved_desc = characters.describe(list(dict.fromkeys(line["speaker"] for line in lines)))
-        if saved_desc:
-            prefix = f"{roles_hint}；沿用已保存形象：" if roles_hint.strip() else "沿用已保存形象："
-            roles_hint = prefix + saved_desc
-
-        roles, scenes, note = build_scenes(
-            api_key=api_key.strip(),
-            title=final_title,
-            lines=lines,
-            roles_hint=roles_hint,
-            scene_hint=scene_hint,
-        )
-        log += note + "\n"
-
-        reused = characters.apply(roles)
+        pairs = characters.candidates(roles)
+        allowed = match_saved_roles_ai(api_key.strip(), pairs) if pairs else set()
+        if allowed is None:
+            log += "角色档案判断不可用，只复用名字和性别都一致的档案。\n"
+        reused = characters.apply(roles, allowed)
         if reused:
+            # 性别可能被角色档案纠正，只给还没音色的角色补分配，保留原音色
+            assign_voices(roles, only_missing=True)
             log += f"复用已保存的角色形象：{'、'.join(reused)}\n"
 
         meta = {
@@ -366,9 +372,9 @@ def build_ui() -> gr.Blocks:
         extract_btn = gr.Button("从对话中提取角色和场景", size="sm")
         extract_status = gr.Markdown()
         gr.Markdown(
-            "格式要求：每句一行，`角色：英文台词`。角色名随你写（医生、老师、面试官都行），"
-            "第一行可用 `情景模拟：主题` 指定主题。括号里的 `(中文：…)` 会直接用作字幕，"
-            "`(谐音：…)` 会被忽略。角色形象、音色、画面描述和中文翻译都会自动生成。"
+            "文本由大模型理解，不要求固定格式：常见的 `角色：英文台词`、`角色 英文台词` 都能识别，"
+            "角色表、考核重点、标题这类说明行会自动跳过，`(谐音：…)` 会被忽略。"
+            "角色形象、音色、画面描述和中文翻译都会自动生成。"
         )
 
         speed = gr.Slider(
@@ -386,20 +392,10 @@ def build_ui() -> gr.Blocks:
         last_dir = gr.State("")
         open_btn = gr.Button("打开输出文件夹")
 
-        script_file.change(
-            load_script_file,
-            inputs=[script_file, roles_box, scene_box],
-            outputs=[script_text, roles_box, scene_box],
-        )
-        # 粘贴或输入时实时提取，input 比 change 更及时（change 要等失焦）
-        script_text.input(
-            fill_hints,
-            inputs=[script_text, roles_box, scene_box],
-            outputs=[roles_box, scene_box],
-        )
+        script_file.change(load_script_file, inputs=[script_file], outputs=[script_text])
         extract_btn.click(
             extract_hints_clicked,
-            inputs=[script_text, roles_box, scene_box],
+            inputs=[script_text, roles_box, scene_box, api_key],
             outputs=[roles_box, scene_box, extract_status],
         )
         generate_btn.click(

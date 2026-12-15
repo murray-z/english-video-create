@@ -13,6 +13,9 @@ from pathlib import Path
 from media_generator import QwenMediaGenerator
 from prompts import (
     DEFAULT_SIZE,
+    PROTAGONIST_PROMPT,
+    build_check_prompt,
+    build_portrait_check_prompt,
     build_portrait_prompt,
     build_scene_prompt,
 )
@@ -41,50 +44,87 @@ class CharacterStore:
         return self.load().get(self.key(role))
 
     def remember(self, role: dict, portrait: Path | None) -> None:
-        """记录角色外观；内容没变化时不重复写盘。"""
+        """记录角色外观和音色。
+
+        同名同性别已经有档案时不再覆盖：模型的形象描述每次都会有措辞差异，
+        覆盖就等于每集给同一个角色换张脸。是否沿用旧档案交给 apply 判断。
+        """
         entry = {
             "name": role.get("name", ""),
             "gender": role.get("gender", "female"),
             "age": role.get("age", ""),
             "appearance": role.get("appearance", ""),
+            "voice": role.get("voice", ""),
             "portrait": portrait.name if portrait else "",
+            "protagonist": bool(role.get("protagonist")),
         }
         data = self.load()
-        if data.get(self.key(role)) == entry:
+        key = self.key(role)
+        old = data.get(key)
+        if old and old.get("appearance") and old["appearance"] != entry["appearance"]:
             return
-        data[self.key(role)] = entry
+        if old == entry:
+            return
+        data[key] = entry
         self.dir.mkdir(parents=True, exist_ok=True)
         self.path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    def apply(self, roles: list[dict]) -> list[str]:
-        """把已保存的外观套回本次角色表，返回复用的角色名。"""
+    def candidates(self, roles: list[dict]) -> list[tuple[dict, dict]]:
+        """能套上已保存档案的角色，[(本次角色, 档案)]，交给模型判断是不是同一个人。"""
         data = self.load()
+        by_name: dict[str, dict] = {}
+        for item in data.values():
+            by_name.setdefault(item.get("name", ""), item)
+        pairs = []
+        for role in roles:
+            if role.get("narrator"):
+                continue
+            saved = data.get(self.key(role)) or by_name.get(role.get("name", ""))
+            if saved and saved.get("appearance"):
+                pairs.append((role, saved))
+        return pairs
+
+    def apply(self, roles: list[dict], allowed: set[str] | None = None) -> list[str]:
+        """把已保存的角色档案套回本次角色表，返回复用的角色名。
+
+        已经确认是同一个人（allowed 里有名字）才复用，避免不同剧本里的
+        「前台」「顾客」互相串用形象；没有判断结果时只认名字和性别都一致的档案。
+        """
+        data = self.load()
+        by_name: dict[str, dict] = {}
+        for item in data.values():
+            by_name.setdefault(item.get("name", ""), item)
+
         reused = []
         for role in roles:
-            if role.get("narrator") or role.get("protagonist"):
+            if role.get("narrator"):
                 continue
-            saved = data.get(self.key(role))
+            exact = data.get(self.key(role))
+            saved = exact or by_name.get(role.get("name", ""))
             if not saved or not saved.get("appearance"):
+                continue
+            if allowed is None:
+                if exact is None:  # 没有模型判断时只信完全一致的档案
+                    continue
+            elif role.get("name") not in allowed:
                 continue
             role["age"] = saved.get("age") or role.get("age", "")
             role["appearance"] = saved["appearance"]
+            saved_gender = saved.get("gender") or role.get("gender")
+            if saved_gender != role.get("gender"):
+                role["gender"] = saved_gender
+                role["voice"] = saved.get("voice") or ""  # 性别变了，旧音色作废
+            elif saved.get("voice"):
+                role["voice"] = saved["voice"]
+            role["protagonist"] = bool(saved.get("protagonist"))
             reused.append(role.get("name", ""))
-        return reused
 
-    def describe(self, names: list[str]) -> str:
-        """给大模型的提示：已生成过的角色沿用原设定，保证分镜写的形象一致。"""
-        data = self.load()
-        parts = []
-        for name in names:
-            saved = next(
-                (item for item in data.values() if item.get("name") == name and item.get("appearance")),
-                None,
-            )
-            if not saved:
-                continue
-            gender = "男" if saved.get("gender") == "male" else "女"
-            parts.append(f"{name}（{gender}，{saved.get('age', '')}，{saved['appearance']}）")
-        return "；".join(parts)
+        # 主角只能有一个；档案里标记过主角的角色优先
+        learners = [role for role in roles if role.get("protagonist")]
+        if learners:
+            for role in roles:
+                role["protagonist"] = role is learners[0]
+        return reused
 
 
 class Episode:
@@ -94,11 +134,14 @@ class Episode:
         gen: QwenMediaGenerator | None = None,
         speed: float | None = None,
         cache_dir: str | Path | None = None,
+        verify: bool = True,
     ):
         self.dir = Path(episode_dir).resolve()
         self.meta = json.loads((self.dir / "episode.json").read_text(encoding="utf-8"))
         self.size = self.meta.get("image_size", DEFAULT_SIZE)
         self.speed = float(speed if speed is not None else self.meta.get("tts_speed", 1.0))
+        # 出图后用视觉模型核对人数和人物，不合格重画一次
+        self.verify = verify
 
         self.roles = self.meta.get("roles", [])
         self.role_map = {role["name"]: role for role in self.roles}
@@ -130,10 +173,10 @@ class Episode:
                 if role.get("narrator"):  # 画外音不生成形象
                     continue
                 if (
-                    role.get("protagonist")
-                    and role.get("gender") == "female"
+                    role.get("appearance") == PROTAGONIST_PROMPT
                     and fixed_protagonist.exists()
                 ):
+                    self.characters.remember(role, fixed_protagonist)
                     portraits[role["name"]] = fixed_protagonist
                     print(f"[定妆] 主角 {role['name']} 使用项目固定形象")
                     continue
@@ -157,15 +200,10 @@ class Episode:
                 # 画面描述里可能顺带提到没列进 characters 的角色，也要给形象，否则会被画错
                 mentioned = {role["name"] for role in self.roles if role["name"] in scene["image_prompt"]}
                 involved = [role for role in self.roles if role["name"] in set(names) | mentioned]
-                ref_names = list(dict.fromkeys([*names, *[n for n in mentioned if n in portraits]]))
-                references = [str(portraits[name]) for name in ref_names if portraits.get(name)]
-                self.gen.gen_image(
-                    prompt=build_scene_prompt(scene["image_prompt"], involved),
-                    image=references or None,  # 多角色时传多张定妆图
-                    size=self.size,
-                    prompt_extend=True,
-                    filename=str(image_path),
-                )
+                # 参考图顺序 = 提示词里「参考图N」的顺序，人物和形象必须一一对应
+                ref_names = [role["name"] for role in involved if portraits.get(role["name"])]
+                references = [str(portraits[name]) for name in ref_names]
+                self._scene_image(scene, involved, ref_names, references, image_path)
             print(f"[图片] {image_name}")
 
             # 2. 台词音频 + 字幕
@@ -224,8 +262,46 @@ class Episode:
 
     # ------------------------------------------------------------------
 
+    def _scene_image(
+        self,
+        scene: dict,
+        involved: list[dict],
+        ref_names: list[str],
+        references: list[str],
+        image_path: Path,
+    ) -> None:
+        """出一张场景图；用视觉模型核对人数和人物，不合格带着问题重画一次。"""
+        prompt = build_scene_prompt(scene["image_prompt"], involved, ref_names)
+        for attempt in (1, 2):
+            self.gen.gen_image(
+                prompt=prompt,
+                image=references or None,  # 多角色时传多张定妆图
+                size=self.size,
+                prompt_extend=True,
+                filename=str(image_path),
+            )
+            if not (self.verify and involved):
+                return
+            issues = self.gen.check_image(
+                str(image_path), build_check_prompt(scene["image_prompt"], involved)
+            )
+            if not issues:
+                return
+            print(f"[校验] 画面不合格：{'；'.join(issues[:3])}")
+            if attempt == 1:
+                print("[校验] 带着问题重画一次")
+                prompt = build_scene_prompt(scene["image_prompt"], involved, ref_names) + (
+                    "\n上一版画面必须修正的问题：" + "；".join(issues)
+                )
+
+    # ------------------------------------------------------------------
+
     def _portrait(self, role: dict) -> Path | None:
-        """生成（或复用缓存）角色定妆图。失败时降级为无参考图，不中断流程。"""
+        """生成（或复用缓存）角色定妆图，出图后做一次视觉校验。
+
+        定妆图会作为全片所有画面的参考，画错一个人物会污染后面每一张图，
+        所以这里和场景图一样带问题重画一次。失败时降级为无参考图，不中断流程。
+        """
         key = hashlib.sha1(
             f"{role.get('gender', '')}|{role.get('age', '')}|{role.get('appearance', '')}".encode("utf-8")
         ).hexdigest()[:12]
@@ -234,13 +310,26 @@ class Episode:
             self.characters.remember(role, path)
             return path
         self.cache_dir.mkdir(parents=True, exist_ok=True)
+
+        prompt = build_portrait_prompt(role)
+        checked = bool(role.get("protagonist"))  # 主角形象是人工确认过的模板，不用再查
         try:
-            self.gen.gen_image(
-                prompt=build_portrait_prompt(role),
-                size=self.size,
-                prompt_extend=True,
-                filename=str(path),
-            )
+            for attempt in (1, 2):
+                self.gen.gen_image(
+                    prompt=prompt,
+                    size=self.size,
+                    prompt_extend=True,
+                    filename=str(path),
+                )
+                issues = [] if checked or not self.verify else self.gen.check_image(
+                    str(path), build_portrait_check_prompt(role)
+                )
+                if not issues:
+                    break
+                print(f"[校验] 定妆图不合格（{role['name']}）：{'；'.join(issues[:3])}")
+                if attempt == 1:
+                    print("[校验] 带着问题重画一次")
+                    prompt = build_portrait_prompt(role) + "\n上一版必须修正的问题：" + "；".join(issues)
             self.characters.remember(role, path)
             print(f"[定妆] {role['name']} → {path.name}")
             return path

@@ -18,6 +18,13 @@ COMPOSITION_PROMPT = (
     "不要照搬参考图中的留白比例。"
 )
 
+# 多角色是出图最容易串的地方：必须让模型知道每张参考图对应谁
+ASSIGN_PROMPT = (
+    "参考图与人物严格一一对应：每个人物的脸型、发型、肤色、服装都必须来自他自己的参考图，"
+    "不能把一个人的发型或衣服画到另一个人身上，也不要照参考图把同一个人画两遍；"
+    "画面里只出现上面列出的人物，不要多画陌生人。"
+)
+
 NO_TEXT = "画面中不要出现任何文字、字幕或水印。"
 
 DEFAULT_SIZE = "1920*1080"
@@ -31,6 +38,25 @@ PROTAGONIST_PROMPT = (
 )
 
 
+def build_portrait_check_prompt(role: dict) -> str:
+    """定妆图审核：一张坏的定妆图会污染全片画面，只抓一眼能看出的硬错误。"""
+    gender = "男" if role.get("gender") == "male" else "女"
+    return f"""你是角色定妆图的审核员。只检查一眼就能看出的硬错误。
+
+这个角色是：{role.get('name', '')}（{gender}，{role.get('age', '')}，{role.get('appearance', '')}）
+
+只检查这五项：
+1. 人数：画面里是否恰好一个人，有没有多出第二个人或半个人。
+2. 性别：是否画成了相反的性别。
+3. 全身：是否全身入画（头到脚都在画面里），有没有被裁掉头或脚。
+4. 文字：是否出现文字、字幕、字母或水印。
+5. 畸形：是否出现多余的肢体、错位的手脚、两张脸。
+
+服装款式细节、肤色深浅、背景墙面颜色、发型的细微差别都不算错误，「看不清」也不要判不合格。
+
+没有硬错误返回 {{"ok": true, "issues": []}}；有就 ok 写 false，issues 每条一句话说清哪里不对。"""
+
+
 def build_character_prompt(role: dict) -> str:
     """把分镜里推断出的角色设定转成固定形象描述。"""
     gender = "男性" if role.get("gender") == "male" else "女性"
@@ -41,10 +67,20 @@ def build_character_prompt(role: dict) -> str:
     )
 
 
-def build_scene_prompt(scene: str, roles: list[dict]) -> str:
-    """场景图专用：场景描述放最前，避免参考图权重压过场景要求。"""
+def build_scene_prompt(scene: str, roles: list[dict], refs: list[str] | None = None) -> str:
+    """场景图专用：场景描述放最前，人物形象只说一次并绑定到参考图序号。"""
+    refs = refs or []
     parts = [f"场景画面：{scene}", STYLE_PROMPT]
-    parts += [build_character_prompt(role) for role in roles]
+    if roles:
+        lines = ["人物设定（按参考图顺序对应）："]
+        for role in roles:
+            name = role.get("name", "")
+            if name in refs:
+                lines.append(f"参考图{refs.index(name) + 1} = {name}：{role.get('appearance', '')}")
+            else:
+                lines.append(f"{name}（本场景没有参考图，按以下描述绘制）：{role.get('appearance', '')}")
+        parts.append("\n".join(lines))
+        parts.append(ASSIGN_PROMPT)
     parts += [COMPOSITION_PROMPT, NO_TEXT]
     return "\n".join(parts)
 
@@ -58,3 +94,29 @@ def build_portrait_prompt(role: dict) -> str:
         "人物占满画面高度的 85% 以上，全身完整入画，背景为干净的浅米色纯色墙面。",
         NO_TEXT,
     ])
+
+
+def build_check_prompt(scene: str, roles: list[dict]) -> str:
+    """让视觉模型审核出图：只抓一眼能看出的硬错误，避免为细节反复重画。"""
+    people = "；".join(
+        f"{role.get('name', '')}（{'男' if role.get('gender') == 'male' else '女'}，"
+        f"{role.get('appearance', '')}）"
+        for role in roles
+    )
+    return f"""你是短视频插画的审核员。只检查一眼就能看出的硬错误，细节差异不要报。
+
+画面要求：{scene}
+画面中应当恰好有 {len(roles)} 个人物：{people}
+
+只检查这四项：
+1. 人数：画面里的人物数量是否等于 {len(roles)}，有没有多出陌生人、缺少人物，或把同一个人画了两遍。
+2. 性别：有没有把某个角色画成了相反的性别。
+3. 串人：有没有把某个角色的发型或上衣主色明显画到另一个人身上（例如甲穿黄色上衣却画到了乙身上）。
+4. 文字：画面里是否出现文字、字幕、英文字母或水印。
+
+下面这些都不算错误，不要因为它们判不合格：
+服装款式细节（西装套裙还是长裤、鞋子款式）、肤色深浅、包的颜色和款式、
+背景道具的细节、人物被柜台或其他人部分遮挡、「看不清」「无法确认」的情况、整体配色差别。
+
+没有硬错误就返回 {{"ok": true, "issues": []}}。
+有硬错误时 ok 写 false，issues 每条一句话说清哪里不对（例如「画面里只有 2 个人，少了一个」）。"""

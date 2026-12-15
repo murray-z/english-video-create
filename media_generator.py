@@ -1,5 +1,7 @@
 import base64
+import json
 import os
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -10,6 +12,9 @@ import requests
 API_KEY = os.environ.get("DASHSCOPE_API_KEY", "")
 
 API_URL = "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation"
+# 兼容 OpenAI 协议的对话接口：剧本解析和视觉审核都走这里
+CHAT_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
+VISION_MODEL = "qwen3-vl-plus"
 
 SUPPORTED_IMG_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".tiff", ".webp", ".gif"}
 MIME_MAP = {
@@ -202,6 +207,62 @@ class QwenMediaGenerator:
         if speed != 1.0:
             self._change_speed(path, speed)
         return str(path)
+
+    # ------------------------------------------------------------------
+    # 出图审核（视觉模型）
+    # ------------------------------------------------------------------
+
+    def check_image(self, image: str, criteria: str) -> list[str]:
+        """让视觉模型按 criteria 审核一张图，返回问题列表，空列表表示通过。
+
+        审核本身失败（模型不可用、返回不是 JSON）时返回空列表并打日志，
+        不能因为审核挂掉就中断出片。
+        """
+        payload = {
+            "model": VISION_MODEL,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": self._image_to_input(image)}},
+                    {"type": "text", "text": criteria},
+                ],
+            }],
+            "temperature": 0.0,
+        }
+        try:
+            data = post_json(
+                CHAT_URL,
+                headers=dict(self.session.headers),
+                payload=payload,
+                timeout=120,
+            )
+            content = data["choices"][0]["message"]["content"]
+            if isinstance(content, list):  # 部分模型把内容拆成多段返回
+                content = "".join(
+                    str(part.get("text", "")) for part in content if isinstance(part, dict)
+                )
+            verdict = json.loads(self._json_block(str(content)))
+        except Exception as exc:
+            print(f"[警告] 画面审核不可用（{type(exc).__name__}），跳过校验")
+            return []
+
+        if verdict.get("ok") is True:
+            return []
+        issues = verdict.get("issues") or []
+        if isinstance(issues, str):
+            issues = [issues]
+        return [str(issue).strip() for issue in issues if str(issue).strip()]
+
+    @staticmethod
+    def _json_block(text: str) -> str:
+        text = text.strip()
+        if text.startswith("```"):
+            text = re.sub(r"^```[a-zA-Z]*\s*", "", text)
+            text = re.sub(r"\s*```$", "", text)
+        start, end = text.find("{"), text.rfind("}")
+        if start == -1 or end == -1:
+            raise ValueError("返回内容里没有 JSON")
+        return text[start:end + 1]
 
     @staticmethod
     def _change_speed(path: Path, speed: float) -> None:
